@@ -117,6 +117,22 @@ impl std::str::FromStr for KokoroComputeUnits {
     }
 }
 
+/// Samples a second of the audio that ASR takes and the microphone gives.
+pub const ASR_RATE_HZ: u32 = 16_000;
+
+/// Whether this process may use the microphone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MicrophonePermission {
+    /// The user has not been asked yet; starting capture asks.
+    NotAsked,
+    /// A policy forbids it.
+    Restricted,
+    /// The user said no.
+    Denied,
+    /// The user said yes.
+    Allowed,
+}
+
 /// Main FluidAudio interface for Rust
 ///
 /// Provides access to ASR and VAD functionality.
@@ -199,6 +215,56 @@ impl FluidAudio {
     /// Check if ASR is initialized and ready
     pub fn is_asr_available(&self) -> bool {
         self.bridge.is_asr_available()
+    }
+
+    /// Whether every Parakeet v3 model is in `models_dir`, ready to load,
+    /// without loading or downloading anything.
+    pub fn asr_models_exist_in<P: AsRef<Path>>(models_dir: P) -> bool {
+        ffi::FluidAudioBridge::asr_models_exist_in(&models_dir.as_ref().to_string_lossy())
+    }
+
+    /// Initialize ASR with Parakeet v3 from `models_dir`, rather than from
+    /// FluidAudio's own cache. Missing models are downloaded there only when
+    /// `download` is set; otherwise they are an error. A failure carries the
+    /// Swift side's reason. Transcribe with [`FluidAudio::transcribe_samples`]
+    /// at [`ASR_RATE_HZ`].
+    pub fn init_asr_in<P: AsRef<Path>>(
+        &self,
+        models_dir: P,
+        download: bool,
+    ) -> Result<(), FluidAudioError> {
+        let dir = models_dir.as_ref().to_string_lossy();
+        self.bridge
+            .initialize_asr_in(&dir, download)
+            .map_err(FluidAudioError::from)
+    }
+
+    // ========== Microphone ==========
+
+    /// Whether this process may use the microphone, without asking.
+    pub fn microphone_permission() -> MicrophonePermission {
+        match ffi::FluidAudioBridge::microphone_permission() {
+            0 => MicrophonePermission::NotAsked,
+            1 => MicrophonePermission::Restricted,
+            3 => MicrophonePermission::Allowed,
+            _ => MicrophonePermission::Denied,
+        }
+    }
+
+    /// Starts capturing the default input with `AVAudioEngine` at
+    /// [`ASR_RATE_HZ`] mono, keeping at most `most` samples. macOS asks the
+    /// user for permission the first time. No voice processing and no speech
+    /// recognition of Apple's is used. A failure carries the Swift side's
+    /// reason.
+    pub fn start_microphone(&self, most: usize) -> Result<(), FluidAudioError> {
+        self.bridge
+            .microphone_start(most)
+            .map_err(FluidAudioError::from)
+    }
+
+    /// Stops capture and returns its samples; none when it was not under way.
+    pub fn stop_microphone(&self) -> Vec<f32> {
+        self.bridge.microphone_stop()
     }
 
     // ========== Streaming ASR Methods ==========

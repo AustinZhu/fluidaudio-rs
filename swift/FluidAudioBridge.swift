@@ -24,6 +24,7 @@ class FluidAudioBridgeInternal {
     private var diarizerManager: OfflineDiarizerManager?
     private var streamingAsrManager: SlidingWindowAsrManager?
     private var kokoroManager: KokoroAneManager?
+    private var mic: MicCapture?
     // Model-path diarization: retain the loaded MLModel (the ~4s-to-load part) keyed by
     // model path so repeated in-process diarize calls skip the reload. Guarded by a lock
     // — the Rust bridge is Send+Sync and may be entered concurrently from multiple threads.
@@ -73,7 +74,8 @@ class FluidAudioBridgeInternal {
         guard let manager = asrManager else {
             throw BridgeError.notInitialized
         }
-        var decoderState = try TdtDecoderState()
+        var decoderState = try TdtDecoderState(
+            decoderLayers: asrModels?.version.decoderLayers ?? 2)
 
         let semaphore = DispatchSemaphore(value: 0)
         var result: ASRResult?
@@ -107,7 +109,8 @@ class FluidAudioBridgeInternal {
         guard let manager = asrManager else {
             throw BridgeError.notInitialized
         }
-        var decoderState = try TdtDecoderState()
+        var decoderState = try TdtDecoderState(
+            decoderLayers: asrModels?.version.decoderLayers ?? 2)
 
         let semaphore = DispatchSemaphore(value: 0)
         var result: ASRResult?
@@ -137,6 +140,73 @@ class FluidAudioBridgeInternal {
 
     func isAsrAvailable() -> Bool {
         return asrManager != nil
+    }
+
+    // MARK: - ASR in a model folder of the caller's
+
+    /// The folder of the Parakeet v3 models inside `directory`.
+    static func asrFolder(in directory: URL) -> URL {
+        directory.appendingPathComponent(Repo.parakeetV3.folderName, isDirectory: true)
+    }
+
+    /// Whether every Parakeet v3 model is in `directory`, ready to load.
+    static func asrModelsExist(in directory: URL) -> Bool {
+        AsrModels.modelsExist(at: asrFolder(in: directory), version: .v3)
+    }
+
+    /// Loads Parakeet v3 from `directory`. Missing models are downloaded there
+    /// when `download` is set, and are an error otherwise: nothing is fetched
+    /// unless the caller asks.
+    func initializeAsr(in directory: URL, download: Bool) throws {
+        let version = AsrModelVersion.v3
+        let folder = Self.asrFolder(in: directory)
+        let semaphore = DispatchSemaphore(value: 0)
+        var initError: Error?
+
+        Task {
+            do {
+                if !AsrModels.modelsExist(at: folder, version: version) {
+                    guard download else {
+                        throw hearingError("the recogniser is not downloaded")
+                    }
+                    _ = try await AsrModels.download(to: folder, version: version)
+                }
+                let models = try await AsrModels.load(from: folder, version: version)
+                let manager = AsrManager()
+                try await manager.loadModels(models)
+                self.asrDecoderState = try TdtDecoderState(
+                    decoderLayers: models.version.decoderLayers)
+                self.asrModels = models
+                self.asrManager = manager
+            } catch {
+                initError = error
+            }
+            semaphore.signal()
+        }
+
+        semaphore.wait()
+
+        if let error = initError {
+            throw error
+        }
+    }
+
+    // MARK: - Microphone
+
+    /// Starts capturing the default input at 16 kHz mono, keeping at most
+    /// `most` samples. Capture that is under way is stopped first.
+    func startMicrophone(most: Int) throws {
+        _ = mic?.stop()
+        let capture = MicCapture(most: most)
+        try capture.start()
+        mic = capture
+    }
+
+    /// Stops capture and returns what it took; nothing when none was under way.
+    func stopMicrophone() -> [Float] {
+        let samples = mic?.stop() ?? []
+        mic = nil
+        return samples
     }
 
     /// Map a kesha/espeak-style language tag to a KokoroAne variant. This maps
@@ -800,6 +870,8 @@ class FluidAudioBridgeInternal {
         sortformerCacheLock.unlock()
         streamingAsrManager = nil
         kokoroManager = nil
+        _ = mic?.stop()
+        mic = nil
     }
 }
 

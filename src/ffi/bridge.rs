@@ -130,7 +130,6 @@ extern "C" {
     ) -> i32;
     fn fluidaudio_itn_is_native_available(bridge: *mut std::ffi::c_void) -> i32;
 
-
     // Cleanup
     fn fluidaudio_cleanup(bridge: *mut std::ffi::c_void);
 
@@ -178,6 +177,29 @@ extern "C" {
         error_len: usize,
     ) -> i32;
     fn fluidaudio_kokoro_free_samples(p: *mut i16);
+
+    // Hearing: the recogniser in a model folder, and the microphone
+    fn fluidaudio_asr_models_exist_in(directory: *const i8) -> i32;
+    fn fluidaudio_initialize_asr_in(
+        bridge: *mut std::ffi::c_void,
+        directory: *const i8,
+        download: i32,
+        error: *mut i8,
+        error_len: usize,
+    ) -> i32;
+    fn fluidaudio_microphone_permission() -> i32;
+    fn fluidaudio_microphone_start(
+        bridge: *mut std::ffi::c_void,
+        most: usize,
+        error: *mut i8,
+        error_len: usize,
+    ) -> i32;
+    fn fluidaudio_microphone_stop(
+        bridge: *mut std::ffi::c_void,
+        out: *mut *mut f32,
+        count: *mut usize,
+    );
+    fn fluidaudio_microphone_free_samples(p: *mut f32);
     fn fluidaudio_is_kokoro_available(bridge: *mut std::ffi::c_void) -> i32;
 
     // Model-path diarization (loads from a pre-staged .mlpackage, no download)
@@ -208,10 +230,14 @@ const ERROR_LEN: usize = 1024;
 
 /// Returns the text the Swift side wrote into `error`.
 fn error_text(error: &[i8]) -> String {
-    let bytes: Vec<u8> = error.iter().take_while(|&&b| b != 0).map(|&b| b as u8).collect();
+    let bytes: Vec<u8> = error
+        .iter()
+        .take_while(|&&b| b != 0)
+        .map(|&b| b as u8)
+        .collect();
     let text = String::from_utf8_lossy(&bytes).into_owned();
     if text.is_empty() {
-        "Kokoro failed without saying why".to_owned()
+        "FluidAudio failed without saying why".to_owned()
     } else {
         text
     }
@@ -331,6 +357,75 @@ impl FluidAudioBridge {
         }
     }
 
+    /// Whether every Parakeet v3 model is in `directory`, ready to load.
+    pub fn asr_models_exist_in(directory: &str) -> bool {
+        let Ok(c_dir) = CString::new(directory) else {
+            return false;
+        };
+        // SAFETY: `c_dir` is a live NUL-terminated string.
+        unsafe { fluidaudio_asr_models_exist_in(c_dir.as_ptr()) == 1 }
+    }
+
+    /// Loads Parakeet v3 from `directory`, downloading what is missing there
+    /// only when `download` is set. The error is the Swift side's own text.
+    pub fn initialize_asr_in(&self, directory: &str, download: bool) -> Result<(), String> {
+        let c_dir = CString::new(directory).map_err(|_| "Invalid model folder")?;
+        let mut error = [0_i8; ERROR_LEN];
+        // SAFETY: `c_dir` is a live NUL-terminated string and `error` has
+        // room for `ERROR_LEN` bytes.
+        let result = unsafe {
+            fluidaudio_initialize_asr_in(
+                self.ptr,
+                c_dir.as_ptr(),
+                i32::from(download),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(error_text(&error))
+        }
+    }
+
+    /// Whether the app may use the microphone, without asking: 0 not asked
+    /// yet, 1 restricted, 2 denied, 3 allowed.
+    pub fn microphone_permission() -> i32 {
+        // SAFETY: it takes and keeps nothing.
+        unsafe { fluidaudio_microphone_permission() }
+    }
+
+    /// Starts capturing the microphone at 16 kHz mono, keeping at most `most`
+    /// samples. The error is the Swift side's own text.
+    pub fn microphone_start(&self, most: usize) -> Result<(), String> {
+        let mut error = [0_i8; ERROR_LEN];
+        // SAFETY: `error` has room for `ERROR_LEN` bytes.
+        let result =
+            unsafe { fluidaudio_microphone_start(self.ptr, most, error.as_mut_ptr(), error.len()) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(error_text(&error))
+        }
+    }
+
+    /// Stops capture and returns what it took.
+    pub fn microphone_stop(&self) -> Vec<f32> {
+        let mut out: *mut f32 = std::ptr::null_mut();
+        let mut count: usize = 0;
+        // SAFETY: `out` and `count` take what Swift hands over.
+        unsafe { fluidaudio_microphone_stop(self.ptr, &mut out, &mut count) };
+        if out.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: Swift allocated `count` samples at `out`; they are copied
+        // out and the buffer is handed back to Swift to free.
+        let samples = unsafe { std::slice::from_raw_parts(out, count) }.to_vec();
+        unsafe { fluidaudio_microphone_free_samples(out) };
+        samples
+    }
+
     /// Synthesize `text` with `voice` at `speed` into 24 kHz mono 16-bit
     /// samples. The error is the Swift side's own text.
     pub fn kokoro_synthesize_samples(
@@ -370,7 +465,12 @@ impl FluidAudioBridge {
 
     /// Synthesize `text` with `voice` at `speed`; returns the complete WAV bytes
     /// produced by FluidAudio's KokoroAneManager (24 kHz mono 16-bit PCM (i16), peak-normalized).
-    pub fn kokoro_synthesize(&self, text: &str, voice: &str, speed: f32) -> Result<Vec<u8>, String> {
+    pub fn kokoro_synthesize(
+        &self,
+        text: &str,
+        voice: &str,
+        speed: f32,
+    ) -> Result<Vec<u8>, String> {
         let c_text = CString::new(text).map_err(|_| "Invalid text")?;
         let c_voice = CString::new(voice).map_err(|_| "Invalid voice")?;
         let mut out_bytes: *mut u8 = std::ptr::null_mut();
@@ -829,9 +929,8 @@ impl FluidAudioBridge {
     pub fn itn_normalize_sentence(&self, text: &str) -> Result<String, String> {
         let c_text = CString::new(text).map_err(|_| "Invalid text (NUL byte)")?;
         let mut out_ptr: *mut i8 = std::ptr::null_mut();
-        let status = unsafe {
-            fluidaudio_itn_normalize_sentence(self.ptr, c_text.as_ptr(), &mut out_ptr)
-        };
+        let status =
+            unsafe { fluidaudio_itn_normalize_sentence(self.ptr, c_text.as_ptr(), &mut out_ptr) };
         if status != 0 {
             return Err("ITN normalize_sentence failed".to_string());
         }
