@@ -130,51 +130,6 @@ extern "C" {
     ) -> i32;
     fn fluidaudio_itn_is_native_available(bridge: *mut std::ffi::c_void) -> i32;
 
-    // Qwen3 ASR
-    fn fluidaudio_initialize_qwen3_asr(bridge: *mut std::ffi::c_void) -> i32;
-    fn fluidaudio_qwen3_transcribe_samples(
-        bridge: *mut std::ffi::c_void,
-        samples: *const f32,
-        sample_count: u32,
-        language: *const i8,
-        out_text: *mut *mut i8,
-        out_confidence: *mut f32,
-        out_duration: *mut f64,
-        out_processing_time: *mut f64,
-        out_rtfx: *mut f32,
-    ) -> i32;
-    fn fluidaudio_qwen3_transcribe_file(
-        bridge: *mut std::ffi::c_void,
-        path: *const i8,
-        language: *const i8,
-        out_text: *mut *mut i8,
-        out_confidence: *mut f32,
-        out_duration: *mut f64,
-        out_processing_time: *mut f64,
-        out_rtfx: *mut f32,
-    ) -> i32;
-    fn fluidaudio_is_qwen3_asr_available(bridge: *mut std::ffi::c_void) -> i32;
-
-    // Qwen3 Streaming
-    fn fluidaudio_initialize_qwen3_streaming(bridge: *mut std::ffi::c_void) -> i32;
-    fn fluidaudio_qwen3_streaming_start(
-        bridge: *mut std::ffi::c_void,
-        language: *const i8,
-        min_audio_seconds: f64,
-        chunk_seconds: f64,
-        max_audio_seconds: f64,
-    ) -> i32;
-    fn fluidaudio_qwen3_streaming_feed(
-        bridge: *mut std::ffi::c_void,
-        samples: *const f32,
-        count: u32,
-        out_partial_text: *mut *mut i8,
-    ) -> i32;
-    fn fluidaudio_qwen3_streaming_finish(
-        bridge: *mut std::ffi::c_void,
-        out_text: *mut *mut i8,
-    ) -> i32;
-    fn fluidaudio_is_qwen3_streaming_available(bridge: *mut std::ffi::c_void) -> i32;
 
     // Cleanup
     fn fluidaudio_cleanup(bridge: *mut std::ffi::c_void);
@@ -203,6 +158,26 @@ extern "C" {
         out_len: *mut usize,
     ) -> i32;
     fn fluidaudio_kokoro_free_bytes(p: *mut u8);
+    fn fluidaudio_initialize_kokoro_in(
+        bridge: *mut std::ffi::c_void,
+        directory: *const i8,
+        default_voice: *const i8,
+        lang: *const i8,
+        compute_units: *const i8,
+        error: *mut i8,
+        error_len: usize,
+    ) -> i32;
+    fn fluidaudio_kokoro_synthesize_samples(
+        bridge: *mut std::ffi::c_void,
+        text: *const i8,
+        voice: *const i8,
+        speed: f32,
+        out_samples: *mut *mut i16,
+        out_count: *mut usize,
+        error: *mut i8,
+        error_len: usize,
+    ) -> i32;
+    fn fluidaudio_kokoro_free_samples(p: *mut i16);
     fn fluidaudio_is_kokoro_available(bridge: *mut std::ffi::c_void) -> i32;
 
     // Model-path diarization (loads from a pre-staged .mlpackage, no download)
@@ -228,6 +203,20 @@ extern "C" {
 use std::ffi::{CStr, CString};
 
 /// Safe wrapper for the FluidAudio bridge
+/// Room for an error the Swift side writes, in bytes.
+const ERROR_LEN: usize = 1024;
+
+/// Returns the text the Swift side wrote into `error`.
+fn error_text(error: &[i8]) -> String {
+    let bytes: Vec<u8> = error.iter().take_while(|&&b| b != 0).map(|&b| b as u8).collect();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.is_empty() {
+        "Kokoro failed without saying why".to_owned()
+    } else {
+        text
+    }
+}
+
 pub struct FluidAudioBridge {
     ptr: *mut std::ffi::c_void,
 }
@@ -306,6 +295,77 @@ impl FluidAudioBridge {
                 "Failed to initialize Kokoro (compute units: {compute_units})"
             ))
         }
+    }
+
+    /// Initializes Kokoro with its models in `directory`, downloading those
+    /// that are missing there. The error is the Swift side's own text.
+    pub fn initialize_kokoro_in(
+        &self,
+        directory: &str,
+        default_voice: &str,
+        lang: &str,
+        compute_units: &str,
+    ) -> Result<(), String> {
+        let c_dir = CString::new(directory).map_err(|_| "Invalid model folder")?;
+        let c_voice = CString::new(default_voice).map_err(|_| "Invalid voice")?;
+        let c_lang = CString::new(lang).map_err(|_| "Invalid lang")?;
+        let c_units = CString::new(compute_units).map_err(|_| "Invalid compute units")?;
+        let mut error = [0_i8; ERROR_LEN];
+        // SAFETY: every pointer is a live NUL-terminated string or `error`,
+        // which has room for `ERROR_LEN` bytes.
+        let result = unsafe {
+            fluidaudio_initialize_kokoro_in(
+                self.ptr,
+                c_dir.as_ptr(),
+                c_voice.as_ptr(),
+                c_lang.as_ptr(),
+                c_units.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(error_text(&error))
+        }
+    }
+
+    /// Synthesize `text` with `voice` at `speed` into 24 kHz mono 16-bit
+    /// samples. The error is the Swift side's own text.
+    pub fn kokoro_synthesize_samples(
+        &self,
+        text: &str,
+        voice: &str,
+        speed: f32,
+    ) -> Result<Vec<i16>, String> {
+        let c_text = CString::new(text).map_err(|_| "Invalid text")?;
+        let c_voice = CString::new(voice).map_err(|_| "Invalid voice")?;
+        let mut out: *mut i16 = std::ptr::null_mut();
+        let mut count: usize = 0;
+        let mut error = [0_i8; ERROR_LEN];
+        // SAFETY: as in `initialize_kokoro_in`; `out` and `count` take what
+        // Swift hands over.
+        let result = unsafe {
+            fluidaudio_kokoro_synthesize_samples(
+                self.ptr,
+                c_text.as_ptr(),
+                c_voice.as_ptr(),
+                speed,
+                &mut out,
+                &mut count,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if result != 0 || out.is_null() {
+            return Err(error_text(&error));
+        }
+        // SAFETY: Swift allocated `count` samples at `out`; they are copied
+        // out and the buffer is handed back to Swift to free.
+        let samples = unsafe { std::slice::from_raw_parts(out, count) }.to_vec();
+        unsafe { fluidaudio_kokoro_free_samples(out) };
+        Ok(samples)
     }
 
     /// Synthesize `text` with `voice` at `speed`; returns the complete WAV bytes
@@ -655,216 +715,6 @@ impl FluidAudioBridge {
 
     pub fn is_diarization_available(&self) -> bool {
         unsafe { fluidaudio_is_diarization_available(self.ptr) != 0 }
-    }
-
-    pub fn initialize_qwen3_asr(&self) -> Result<(), String> {
-        let result = unsafe { fluidaudio_initialize_qwen3_asr(self.ptr) };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err("Failed to initialize Qwen3 ASR".to_string())
-        }
-    }
-
-    pub fn qwen3_transcribe_samples(
-        &self,
-        samples: &[f32],
-        language: Option<&str>,
-    ) -> Result<AsrResult, String> {
-        let c_language = language.and_then(|l| CString::new(l).ok());
-
-        let mut text_ptr: *mut i8 = std::ptr::null_mut();
-        let mut confidence: f32 = 0.0;
-        let mut duration: f64 = 0.0;
-        let mut processing_time: f64 = 0.0;
-        let mut rtfx: f32 = 0.0;
-
-        let result = unsafe {
-            fluidaudio_qwen3_transcribe_samples(
-                self.ptr,
-                samples.as_ptr(),
-                samples.len() as u32,
-                c_language
-                    .as_ref()
-                    .map(|s| s.as_ptr())
-                    .unwrap_or(std::ptr::null()),
-                &mut text_ptr,
-                &mut confidence,
-                &mut duration,
-                &mut processing_time,
-                &mut rtfx,
-            )
-        };
-
-        if result != 0 {
-            return Err("Qwen3 transcription failed".to_string());
-        }
-
-        let text = if text_ptr.is_null() {
-            String::new()
-        } else {
-            let text = unsafe { CStr::from_ptr(text_ptr) }
-                .to_string_lossy()
-                .into_owned();
-            unsafe { fluidaudio_free_string(text_ptr) };
-            text
-        };
-
-        Ok(AsrResult {
-            text,
-            confidence,
-            duration,
-            processing_time,
-            rtfx,
-        })
-    }
-
-    pub fn qwen3_transcribe_file(
-        &self,
-        path: &str,
-        language: Option<&str>,
-    ) -> Result<AsrResult, String> {
-        let c_path = CString::new(path).map_err(|_| "Invalid path")?;
-        let c_language = language.and_then(|l| CString::new(l).ok());
-
-        let mut text_ptr: *mut i8 = std::ptr::null_mut();
-        let mut confidence: f32 = 0.0;
-        let mut duration: f64 = 0.0;
-        let mut processing_time: f64 = 0.0;
-        let mut rtfx: f32 = 0.0;
-
-        let result = unsafe {
-            fluidaudio_qwen3_transcribe_file(
-                self.ptr,
-                c_path.as_ptr(),
-                c_language
-                    .as_ref()
-                    .map(|s| s.as_ptr())
-                    .unwrap_or(std::ptr::null()),
-                &mut text_ptr,
-                &mut confidence,
-                &mut duration,
-                &mut processing_time,
-                &mut rtfx,
-            )
-        };
-
-        if result != 0 {
-            return Err("Qwen3 file transcription failed".to_string());
-        }
-
-        let text = if text_ptr.is_null() {
-            String::new()
-        } else {
-            let text = unsafe { CStr::from_ptr(text_ptr) }
-                .to_string_lossy()
-                .into_owned();
-            unsafe { fluidaudio_free_string(text_ptr) };
-            text
-        };
-
-        Ok(AsrResult {
-            text,
-            confidence,
-            duration,
-            processing_time,
-            rtfx,
-        })
-    }
-
-    pub fn is_qwen3_asr_available(&self) -> bool {
-        unsafe { fluidaudio_is_qwen3_asr_available(self.ptr) != 0 }
-    }
-
-    pub fn initialize_qwen3_streaming(&self) -> Result<(), String> {
-        let result = unsafe { fluidaudio_initialize_qwen3_streaming(self.ptr) };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err("Failed to initialize Qwen3 Streaming".to_string())
-        }
-    }
-
-    pub fn qwen3_streaming_start(
-        &self,
-        language: Option<&str>,
-        min_audio_seconds: f64,
-        chunk_seconds: f64,
-        max_audio_seconds: f64,
-    ) -> Result<(), String> {
-        let c_language = language.and_then(|l| CString::new(l).ok());
-
-        let result = unsafe {
-            fluidaudio_qwen3_streaming_start(
-                self.ptr,
-                c_language
-                    .as_ref()
-                    .map(|s| s.as_ptr())
-                    .unwrap_or(std::ptr::null()),
-                min_audio_seconds,
-                chunk_seconds,
-                max_audio_seconds,
-            )
-        };
-
-        if result == 0 {
-            Ok(())
-        } else {
-            Err("Failed to start Qwen3 streaming session".to_string())
-        }
-    }
-
-    pub fn qwen3_streaming_feed(&self, samples: &[f32]) -> Result<Option<String>, String> {
-        let mut partial_text_ptr: *mut i8 = std::ptr::null_mut();
-
-        let result = unsafe {
-            fluidaudio_qwen3_streaming_feed(
-                self.ptr,
-                samples.as_ptr(),
-                samples.len() as u32,
-                &mut partial_text_ptr,
-            )
-        };
-
-        if result != 0 {
-            return Err("Failed to feed samples to Qwen3 streaming".to_string());
-        }
-
-        if partial_text_ptr.is_null() {
-            Ok(None)
-        } else {
-            let text = unsafe { CStr::from_ptr(partial_text_ptr) }
-                .to_string_lossy()
-                .into_owned();
-            unsafe { fluidaudio_free_string(partial_text_ptr) };
-            Ok(Some(text))
-        }
-    }
-
-    pub fn qwen3_streaming_finish(&self) -> Result<String, String> {
-        let mut text_ptr: *mut i8 = std::ptr::null_mut();
-
-        let result = unsafe { fluidaudio_qwen3_streaming_finish(self.ptr, &mut text_ptr) };
-
-        if result != 0 {
-            return Err("Failed to finish Qwen3 streaming session".to_string());
-        }
-
-        let text = if text_ptr.is_null() {
-            String::new()
-        } else {
-            let text = unsafe { CStr::from_ptr(text_ptr) }
-                .to_string_lossy()
-                .into_owned();
-            unsafe { fluidaudio_free_string(text_ptr) };
-            text
-        };
-
-        Ok(text)
-    }
-
-    pub fn is_qwen3_streaming_available(&self) -> bool {
-        unsafe { fluidaudio_is_qwen3_streaming_available(self.ptr) != 0 }
     }
 
     pub fn system_info(&self) -> SystemInfo {
